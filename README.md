@@ -180,6 +180,28 @@ The prompt states only the imperative; the reasoning behind it:
 Reproduce the verification with `python3 tests/review_prompt_probe.py on|off`
 inside the acceptance container (see Testing below).
 
+### Configurable prompt files (`auxiliary.background_review.prompt_files`)
+
+The three built-in review prompts can be replaced by files, without touching the
+plugin, and the replacement is re-read for every review fork (hot reload — edit
+the file, the next fork picks it up; no restart):
+
+```yaml
+auxiliary:
+  background_review:
+    prompt_files:
+      memory: /etc/hermes/review-memory.md
+      skills: /etc/hermes/review-skills.md
+      combined: /etc/hermes/review-combined.md
+```
+
+Fallback rules: a configured file replaces the built-in text only when it exists
+and is non-empty — the whole built-in prompt is swapped, never merged. If the
+key is unset, the dimension is unknown, the file is missing or empty, or reading
+the config fails, that dimension falls back to the built-in plugin text (never
+to the host's official prompts). Only the attributes whose text actually
+changed are re-set. Sample prompt files are not shipped; write your own.
+
 ## Takeover mode (graph as the only memory backend)
 
 `memory.provider: memoryweb` alone is *augmentation*: the built-in memory tool

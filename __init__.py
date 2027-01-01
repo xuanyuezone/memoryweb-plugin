@@ -808,6 +808,9 @@ class MemorywebMemoryProvider(MemoryProvider):
 # Note for operators: the review fork dispatches behind
 # ``auxiliary.background_review.extra_tools`` — list the memoryweb tool names
 # there so the fork may actually call what these prompts direct it to use.
+# Prompt texts are configurable without code changes:
+# ``auxiliary.background_review.prompt_files: {memory|skills|combined: <path>}``
+# — see ``_configured_review_prompts``.
 
 _MEMORYWEB_MEMORY_REVIEW_PROMPT = (
     "Review the conversation above and consider filing durable facts into memory if appropriate.\n\n"
@@ -969,17 +972,57 @@ _REVIEW_PROMPT_DIMENSIONS = {
     "_SKILL_REVIEW_PROMPT": "skills",
     "_COMBINED_REVIEW_PROMPT": "combined",
 }
-# AIAgent class-attribute names. NOTE the runtime's own naming is
-# inconsistent across versions: the scope map looks up "_SKILLS_REVIEW_PROMPT"
-# (plural) while run_agent.py imports the module constant as
-# "_SKILL_REVIEW_PROMPT" (singular) into the class — so both spellings are
-# installed to cover either lookup.
-_REVIEW_PROMPT_OVERRIDES = {
-    "_MEMORY_REVIEW_PROMPT": _MEMORYWEB_MEMORY_REVIEW_PROMPT,
-    "_SKILLS_REVIEW_PROMPT": _MEMORYWEB_SKILLS_REVIEW_PROMPT,
-    "_SKILL_REVIEW_PROMPT": _MEMORYWEB_SKILLS_REVIEW_PROMPT,
-    "_COMBINED_REVIEW_PROMPT": _MEMORYWEB_COMBINED_REVIEW_PROMPT,
+_REVIEW_PROMPT_DEFAULTS = {
+    "memory": _MEMORYWEB_MEMORY_REVIEW_PROMPT,
+    "skills": _MEMORYWEB_SKILLS_REVIEW_PROMPT,
+    "combined": _MEMORYWEB_COMBINED_REVIEW_PROMPT,
 }
+
+
+def _configured_review_prompts() -> dict:
+    """Operator-supplied prompt texts, read at install time.
+
+    ``auxiliary.background_review.prompt_files`` — ``{memory|skills|combined: <path>}``
+    (the background-review config block owns its own prompts). Each file's full text
+    replaces the built-in prompt for that dimension. An unset key, an unknown
+    dimension, a missing/unreadable/empty file or any config failure leaves that
+    dimension on the built-in text — never on the official prompt (the swap below
+    still runs). Returns ``{dimension: text}`` for the dimensions that resolved.
+    """
+    try:
+        try:
+            from hermes_cli.config import load_config_readonly
+            cfg = load_config_readonly()
+        except Exception:
+            from hermes_cli.config import load_config
+            cfg = load_config() or {}
+    except Exception:
+        return {}
+    files = (((cfg or {}).get("auxiliary") or {}).get("background_review") or {}).get("prompt_files")
+    if not isinstance(files, dict):
+        return {}
+    resolved: dict = {}
+    for dim, raw in files.items():
+        if dim not in _REVIEW_PROMPT_DEFAULTS or not raw:
+            continue
+        try:
+            with open(os.path.expanduser(str(raw)), encoding="utf-8") as fh:
+                text = fh.read()
+        except Exception:
+            continue
+        if text.strip():
+            resolved[dim] = text
+    return resolved
+
+
+def _build_review_prompt_overrides() -> dict:
+    """Class-attribute name → prompt text: built-in texts overlaid with configured files."""
+    texts = dict(_REVIEW_PROMPT_DEFAULTS)
+    texts.update(_configured_review_prompts())
+    return {name: texts[dim] for name, dim in _REVIEW_PROMPT_DIMENSIONS.items()}
+
+
+_REVIEW_PROMPT_OVERRIDES = _build_review_prompt_overrides()
 
 
 # ── Background-review fork dispatch ───────────────────────────────────────────
@@ -1323,6 +1366,8 @@ def _install_review_prompt_overrides() -> list:
         from run_agent import AIAgent
     except Exception:
         return []
+    global _REVIEW_PROMPT_OVERRIDES
+    _REVIEW_PROMPT_OVERRIDES = _build_review_prompt_overrides()
     installed = []
     for name, text in _REVIEW_PROMPT_OVERRIDES.items():
         try:
@@ -1331,6 +1376,34 @@ def _install_review_prompt_overrides() -> list:
         except Exception:
             continue
     return installed
+
+
+def _refresh_review_prompt_overrides() -> bool:
+    """Re-read the configured prompt files and re-install the class attributes when a text changed.
+
+    The overrides are built once at import (gateway start), so an edited
+    ~/.hermes/prompts/background-review/*.md would otherwise wait for the next
+    gateway restart. The fork wrapper calls this right before the review reads
+    its prompt (``getattr(agent, "_X_REVIEW_PROMPT")`` happens after the fork is
+    built), so prompt edits take effect from the next review on. Per-instance
+    overrides (the documented per-agent route) are untouched. Returns True when
+    something changed.
+    """
+    global _REVIEW_PROMPT_OVERRIDES
+    try:
+        fresh = _build_review_prompt_overrides()
+        changed = {name: text for name, text in fresh.items() if _REVIEW_PROMPT_OVERRIDES.get(name) != text}
+        if not changed:
+            return False
+        from run_agent import AIAgent
+        for name, text in changed.items():
+            setattr(AIAgent, name, text)
+        _REVIEW_PROMPT_OVERRIDES = fresh
+        _logger.info("memoryweb: background-review prompt files changed — reloaded %s", sorted(changed))
+        return True
+    except Exception:
+        _logger.debug("memoryweb: review prompt refresh failed", exc_info=True)
+        return False
 
 
 def register(ctx) -> dict:
