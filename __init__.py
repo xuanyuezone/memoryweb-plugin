@@ -30,7 +30,9 @@ What each surface does:
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -806,6 +808,9 @@ class MemorywebMemoryProvider(MemoryProvider):
 # Note for operators: the review fork dispatches behind
 # ``auxiliary.background_review.extra_tools`` — list the memoryweb tool names
 # there so the fork may actually call what these prompts direct it to use.
+# Prompt texts are configurable without code changes:
+# ``auxiliary.background_review.prompt_files: {memory|skills|combined: <path>}``
+# — see ``_configured_review_prompts``.
 
 _MEMORYWEB_MEMORY_REVIEW_PROMPT = (
     "Review the conversation above and consider filing durable facts into memory if appropriate.\n\n"
@@ -956,17 +961,378 @@ _MEMORYWEB_COMBINED_REVIEW_PROMPT = (
     "'Nothing to save.' and stop — but don't reach for that conclusion as a default."
 )
 
-# AIAgent class-attribute names. NOTE the runtime's own naming is
+# AIAgent class-attribute names → review dimension. NOTE the runtime's own naming is
 # inconsistent across versions: the scope map looks up "_SKILLS_REVIEW_PROMPT"
 # (plural) while run_agent.py imports the module constant as
 # "_SKILL_REVIEW_PROMPT" (singular) into the class — so both spellings are
 # installed to cover either lookup.
-_REVIEW_PROMPT_OVERRIDES = {
-    "_MEMORY_REVIEW_PROMPT": _MEMORYWEB_MEMORY_REVIEW_PROMPT,
-    "_SKILLS_REVIEW_PROMPT": _MEMORYWEB_SKILLS_REVIEW_PROMPT,
-    "_SKILL_REVIEW_PROMPT": _MEMORYWEB_SKILLS_REVIEW_PROMPT,
-    "_COMBINED_REVIEW_PROMPT": _MEMORYWEB_COMBINED_REVIEW_PROMPT,
+_REVIEW_PROMPT_DIMENSIONS = {
+    "_MEMORY_REVIEW_PROMPT": "memory",
+    "_SKILLS_REVIEW_PROMPT": "skills",
+    "_SKILL_REVIEW_PROMPT": "skills",
+    "_COMBINED_REVIEW_PROMPT": "combined",
 }
+_REVIEW_PROMPT_DEFAULTS = {
+    "memory": _MEMORYWEB_MEMORY_REVIEW_PROMPT,
+    "skills": _MEMORYWEB_SKILLS_REVIEW_PROMPT,
+    "combined": _MEMORYWEB_COMBINED_REVIEW_PROMPT,
+}
+
+
+def _configured_review_prompts() -> dict:
+    """Operator-supplied prompt texts, read at install time.
+
+    ``auxiliary.background_review.prompt_files`` — ``{memory|skills|combined: <path>}``
+    (the background-review config block owns its own prompts). Each file's full text
+    replaces the built-in prompt for that dimension. An unset key, an unknown
+    dimension, a missing/unreadable/empty file or any config failure leaves that
+    dimension on the built-in text — never on the official prompt (the swap below
+    still runs). Returns ``{dimension: text}`` for the dimensions that resolved.
+    """
+    try:
+        try:
+            from hermes_cli.config import load_config_readonly
+            cfg = load_config_readonly()
+        except Exception:
+            from hermes_cli.config import load_config
+            cfg = load_config() or {}
+    except Exception:
+        return {}
+    files = (((cfg or {}).get("auxiliary") or {}).get("background_review") or {}).get("prompt_files")
+    if not isinstance(files, dict):
+        return {}
+    resolved: dict = {}
+    for dim, raw in files.items():
+        if dim not in _REVIEW_PROMPT_DEFAULTS or not raw:
+            continue
+        try:
+            with open(os.path.expanduser(str(raw)), encoding="utf-8") as fh:
+                text = fh.read()
+        except Exception:
+            continue
+        if text.strip():
+            resolved[dim] = text
+    return resolved
+
+
+def _build_review_prompt_overrides() -> dict:
+    """Class-attribute name → prompt text: built-in texts overlaid with configured files."""
+    texts = dict(_REVIEW_PROMPT_DEFAULTS)
+    texts.update(_configured_review_prompts())
+    return {name: texts[dim] for name, dim in _REVIEW_PROMPT_DIMENSIONS.items()}
+
+
+_REVIEW_PROMPT_OVERRIDES = _build_review_prompt_overrides()
+
+
+# ── Background-review fork dispatch ───────────────────────────────────────────
+#
+# The review fork never receives the parent's MemoryManager:
+# ``build_cache_parity_fork`` constructs it with ``skip_memory=True`` (an
+# external provider scoped to the parent's session_id would sync the harness
+# prompt into the user's memory namespace) and copies only the built-in store
+# flags. The fork still ADVERTISES the parent's tools[] — memoryweb_* included
+# — and ``auxiliary.background_review.extra_tools`` whitelists those names at
+# dispatch, so a call passes every gate and then dies in ``registry.dispatch``
+# with "Unknown tool": provider tools are routed through the manager
+# (``is_memory_provider_tool`` → ``_memory_manager.handle_tool_call``), never
+# through the registry. Every review prompt above directs the fork at those
+# tools, so without this seam a review can read skills but never write the
+# graph (observed: 75/75 reviews over eight days, 469 "Unknown tool" errors,
+# zero nodes filed).
+#
+# Plugin-side fix — wrap the fork constructor (the single chokepoint every
+# review path goes through: automatic, /refine, idle-queue deferral) and hand
+# the fork a DISPATCH-ONLY view of the PARENT's manager:
+#   • has_tool / handle_tool_call delegate to the real manager — the native
+#     path (catch-up, secret redaction, caller-scope check, provider handler).
+#   • every lifecycle hook is a no-op: the review turn is never synced into the
+#     user's memory namespace (the reason the host withholds the manager), and
+#     the fork's teardown can never shut the parent's server down.
+#   • forget tools are refused — the unattended posture the provider itself
+#     applies to non-primary contexts; the review whitelist excludes them anyway.
+# Same seam, second wrap: ``summarize_background_review_actions`` only
+# recognises the built-in ``memory``/``skill_manage`` tools, so a review that
+# filed graph nodes would still log ``result=none`` and publish nothing.
+# memoryweb write results become "Memory graph: …" action lines, which the host
+# classifies as memory work and surfaces like any other review action.
+#
+# Fail-silent: any error leaves the host behaviour untouched (and the symptom
+# above returns — grep agent.log for "Unknown tool: memoryweb_"). ``register()``
+# reports both wraps in its diagnostics dict; tests/review_fork_dispatch_probe.py
+# exercises the attach against a live memoryweb server.
+
+_REVIEW_FORK_DISPATCH_TAG = "_memoryweb_fork_dispatch"
+_REVIEW_FORK_WRITE_ORIGINS = ("background_review", "refine_review")
+_REVIEW_FORK_DISPATCH_INSTALLED = False
+_REVIEW_SUMMARY_INSTALLED = False
+_logger = logging.getLogger("hermes.plugins.memoryweb")
+
+
+class _ReviewForkDispatch:
+    """Dispatch-only view of the PARENT's MemoryManager for a review fork.
+
+    ``is_memory_provider_tool`` needs a truthy ``agent._memory_manager`` with
+    ``has_tool``; the executor then calls ``handle_tool_call(name, args,
+    caller_gsk=…)``. Everything else the loop may touch during the fork's turn
+    or teardown is a no-op on purpose (see the module comment).
+    """
+
+    __slots__ = ("_manager", "_names")
+
+    def __init__(self, manager: Any, names: Any) -> None:
+        self._manager = manager
+        self._names = frozenset(names)
+
+    @property
+    def providers(self) -> Any:
+        return getattr(self._manager, "providers", ())
+
+    def has_tool(self, tool_name: str) -> bool:
+        return tool_name in self._names and bool(self._manager.has_tool(tool_name))
+
+    def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+        if not self.has_tool(tool_name):
+            return json.dumps({"error": f"No memory provider handles tool '{tool_name}' in this review"})
+        server_tool = tool_name[len(TOOL_PREFIX):] if tool_name.startswith(TOOL_PREFIX) else tool_name
+        if server_tool in _FORGET_TOOLS:
+            return json.dumps({
+                "error": f"memoryweb '{server_tool}' is not available to a background review "
+                         "(unattended context; forget from the session, not from a review fork)",
+            })
+        return self._manager.handle_tool_call(tool_name, args or {}, **kwargs)
+
+    # -- lifecycle: no-ops (the review turn must not touch the memory namespace) --
+    def on_turn_start(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def prefetch_all(self, *args: Any, **kwargs: Any) -> str:
+        return ""
+
+    def queue_prefetch_all(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def describe_recall(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def build_system_prompt(self, *args: Any, **kwargs: Any) -> str:
+        return ""
+
+    def sync_all(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def on_session_end(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def on_session_switch(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def notify_memory_tool_write(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def claim_teardown(self, *args: Any, **kwargs: Any) -> bool:
+        return False
+
+    def release_soft(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def shutdown_all(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _attach_review_fork_dispatch(parent_agent: Any, review_agent: Any) -> bool:
+    """Give ``review_agent`` dispatch-only access to the parent's memoryweb tools.
+
+    Returns False (and changes nothing) when the parent has no live manager, when
+    the host already handed the fork a manager, or on any error.
+    """
+    try:
+        if review_agent is None:
+            return False
+        if getattr(review_agent, "_memory_manager", None) is not None:
+            return False  # the host now provides one: stay out of the way
+        manager = getattr(parent_agent, "_memory_manager", None)
+        if manager is None or not callable(getattr(manager, "handle_tool_call", None)):
+            return False
+        candidates: set = set()
+        claimed = getattr(parent_agent, "_memory_provider_tool_names", None)
+        if isinstance(claimed, (set, frozenset, list, tuple)):
+            candidates.update(str(n) for n in claimed)
+        for tool in getattr(parent_agent, "tools", None) or []:
+            if isinstance(tool, dict):
+                candidates.add(str((tool.get("function") or {}).get("name") or ""))
+        names = {n for n in candidates if n.startswith(TOOL_PREFIX) and manager.has_tool(n)}
+        if not names:
+            return False
+        review_agent._memory_manager = _ReviewForkDispatch(manager, names)
+        review_agent._memory_provider_tool_names = set(names)
+        return True
+    except Exception:
+        _logger.debug("memoryweb: review-fork dispatch attach failed", exc_info=True)
+        return False
+
+
+def _install_review_fork_dispatch() -> bool:
+    """Wrap ``agent.background_review.build_cache_parity_fork`` (idempotent)."""
+    global _REVIEW_FORK_DISPATCH_INSTALLED
+    try:
+        import agent.background_review as br
+    except Exception:
+        return False
+    current = getattr(br, "build_cache_parity_fork", None)
+    if getattr(current, _REVIEW_FORK_DISPATCH_TAG, False):
+        _REVIEW_FORK_DISPATCH_INSTALLED = True
+        return True
+    if current is None:
+        return False
+    original = current
+
+    @functools.wraps(original)
+    def build_cache_parity_fork(agent: Any, *args: Any, **kwargs: Any) -> Any:
+        review_agent, rt, routed = original(agent, *args, **kwargs)
+        try:
+            if kwargs.get("write_origin", "background_review") in _REVIEW_FORK_WRITE_ORIGINS:
+                _attach_review_fork_dispatch(agent, review_agent)
+                # Prompt files are read by the host right after this fork is built;
+                # refreshing here makes an edited ~/.hermes/prompts/background-review/*.md
+                # effective from the next review on, without a gateway restart.
+                _refresh_review_prompt_overrides()
+        except Exception:
+            _logger.debug("memoryweb: review-fork dispatch attach raised", exc_info=True)
+        return review_agent, rt, routed
+
+    setattr(build_cache_parity_fork, _REVIEW_FORK_DISPATCH_TAG, True)
+    br.build_cache_parity_fork = build_cache_parity_fork
+    _REVIEW_FORK_DISPATCH_INSTALLED = True
+    _logger.info("memoryweb: review forks now dispatch memoryweb_* through the parent's memory manager")
+    return True
+
+
+def _graph_node_labels(result: Any) -> list[str]:
+    """Labels of nodes/edges in a remember/revise/connect result, tolerant across shapes."""
+    out: list[str] = []
+
+    def walk(x: Any) -> None:
+        if isinstance(x, dict):
+            if "label" in x and ("id" in x or "domain" in x):
+                out.append(str(x.get("label") or ""))
+                return
+            for key in ("node", "nodes", "results", "items", "edge", "edges", "connections"):
+                if key in x:
+                    walk(x[key])
+        elif isinstance(x, list):
+            for item in x:
+                walk(item)
+
+    walk(result)
+    seen: set = set()
+    return [label for label in out if label and not (label in seen or seen.add(label))]
+
+
+def _format_graph_action(tool: str, args: dict, result: Any) -> Optional[str]:
+    """One "Memory graph: …" line for a successful memoryweb write, else None."""
+    if tool == "remember":
+        labels = _graph_node_labels(result) or [str(args.get("label") or "")]
+        return "Memory graph: created " + "; ".join(label[:60] for label in labels[:5])
+    if tool == "revise":
+        labels = _graph_node_labels(result) or [str(args.get("id") or "")]
+        return "Memory graph: revised " + "; ".join(label[:60] for label in labels[:5])
+    if tool == "connect":
+        items = result.get("edges") if isinstance(result, dict) and "edges" in result else result
+        items = items if isinstance(items, list) else [items]
+        parts: list[str] = []
+        for item in items:
+            edge = item.get("edge") if isinstance(item, dict) and isinstance(item.get("edge"), dict) else item
+            if not isinstance(edge, dict):
+                continue
+            src = edge.get("from_memory") or edge.get("from") or edge.get("from_id") or "?"
+            dst = edge.get("to_memory") or edge.get("to") or edge.get("to_id") or "?"
+            rel = edge.get("relationship") or ""
+            parts.append(f"{str(src)[:24]}→{str(dst)[:24]}({rel})" if rel else f"{str(src)[:24]}→{str(dst)[:24]}")
+        return "Memory graph: connected " + "; ".join(parts[:5]) if parts else None
+    return None
+
+
+def _memoryweb_review_action_lines(review_messages: list, prior_snapshot: list) -> list[str]:
+    """"Memory graph: …" lines for memoryweb writes the review fork made after ``prior_snapshot``."""
+    prior_ids = {
+        m.get("tool_call_id") for m in prior_snapshot or []
+        if isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id")
+    }
+    calls: dict = {}
+    for msg in review_messages or []:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            tcid = tc.get("id")
+            if not tcid or not name.startswith(TOOL_PREFIX):
+                continue
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            calls[tcid] = (name[len(TOOL_PREFIX):], args if isinstance(args, dict) else {})
+    lines: list[str] = []
+    for msg in review_messages or []:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        tcid = msg.get("tool_call_id")
+        if not tcid or tcid in prior_ids or tcid not in calls:
+            continue
+        try:
+            data = json.loads(msg.get("content") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(data, dict) or "error" in data:
+            continue
+        tool, args = calls[tcid]
+        try:
+            line = _format_graph_action(tool, args, data.get("result"))
+        except Exception:
+            line = None
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _install_review_summary_patch() -> bool:
+    """Wrap ``summarize_background_review_actions`` so memoryweb writes surface (idempotent)."""
+    global _REVIEW_SUMMARY_INSTALLED
+    try:
+        import agent.background_review as br
+    except Exception:
+        return False
+    current = getattr(br, "summarize_background_review_actions", None)
+    tag = _REVIEW_FORK_DISPATCH_TAG + "_summary"
+    if getattr(current, tag, False):
+        _REVIEW_SUMMARY_INSTALLED = True
+        return True
+    if current is None:
+        return False
+    original = current
+
+    @functools.wraps(original)
+    def summarize_background_review_actions(review_messages, prior_snapshot, notification_mode="on"):
+        try:
+            actions = list(original(review_messages, prior_snapshot, notification_mode) or [])
+        except Exception:
+            actions = []
+        if str(notification_mode or "on").lower() == "off":
+            return actions
+        try:
+            actions.extend(_memoryweb_review_action_lines(review_messages, prior_snapshot))
+        except Exception:
+            _logger.debug("memoryweb: review summary lines failed", exc_info=True)
+        return actions
+
+    setattr(summarize_background_review_actions, tag, True)
+    br.summarize_background_review_actions = summarize_background_review_actions
+    _REVIEW_SUMMARY_INSTALLED = True
+    return True
 
 
 def _memoryweb_memory_face_active() -> bool:
@@ -1000,6 +1366,8 @@ def _install_review_prompt_overrides() -> list:
         from run_agent import AIAgent
     except Exception:
         return []
+    global _REVIEW_PROMPT_OVERRIDES
+    _REVIEW_PROMPT_OVERRIDES = _build_review_prompt_overrides()
     installed = []
     for name, text in _REVIEW_PROMPT_OVERRIDES.items():
         try:
@@ -1008,6 +1376,34 @@ def _install_review_prompt_overrides() -> list:
         except Exception:
             continue
     return installed
+
+
+def _refresh_review_prompt_overrides() -> bool:
+    """Re-read the configured prompt files and re-install the class attributes when a text changed.
+
+    The overrides are built once at import (gateway start), so an edited
+    ~/.hermes/prompts/background-review/*.md would otherwise wait for the next
+    gateway restart. The fork wrapper calls this right before the review reads
+    its prompt (``getattr(agent, "_X_REVIEW_PROMPT")`` happens after the fork is
+    built), so prompt edits take effect from the next review on. Per-instance
+    overrides (the documented per-agent route) are untouched. Returns True when
+    something changed.
+    """
+    global _REVIEW_PROMPT_OVERRIDES
+    try:
+        fresh = _build_review_prompt_overrides()
+        changed = {name: text for name, text in fresh.items() if _REVIEW_PROMPT_OVERRIDES.get(name) != text}
+        if not changed:
+            return False
+        from run_agent import AIAgent
+        for name, text in changed.items():
+            setattr(AIAgent, name, text)
+        _REVIEW_PROMPT_OVERRIDES = fresh
+        _logger.info("memoryweb: background-review prompt files changed — reloaded %s", sorted(changed))
+        return True
+    except Exception:
+        _logger.debug("memoryweb: review prompt refresh failed", exc_info=True)
+        return False
 
 
 def register(ctx) -> dict:
@@ -1035,8 +1431,14 @@ def register(ctx) -> dict:
             registered = False
     active = _memoryweb_memory_face_active()
     installed = _install_review_prompt_overrides() if active else []
+    # The prompts direct the fork at memoryweb_* — make those dispatchable and
+    # their writes visible, or the review can only ever report "Unknown tool".
+    fork_dispatch = _install_review_fork_dispatch() if active else False
+    summary_patch = _install_review_summary_patch() if active else False
     return {
         "memory_provider_registered": registered,
         "memory_face_active": active,
         "review_prompts_installed": installed,
+        "review_fork_dispatch": fork_dispatch,
+        "review_summary_patch": summary_patch,
     }
